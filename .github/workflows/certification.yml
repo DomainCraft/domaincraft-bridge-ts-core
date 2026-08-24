@@ -1,0 +1,89 @@
+# DomainCraft Bridge Certification (TypeScript per-language TCK) — CI Template
+#
+# The frontend analog of DomainCraft/compliance-suite/certification.yml, for the
+# thin `ts-core` bridge. This is the per-language TCK: it certifies the language
+# core ALONE (types/query/permissions) against a hand-written oracle:
+#
+#   * `tsc --noEmit`  — the generated code compiles AND the static type-contract
+#     (type-contract.ts) holds: hidden/readonly exclusions, wire enum values,
+#     `T | null` vs `T | undefined`, per-type filter operators, include
+#     projections. Negative cases use `@ts-expect-error`, so a bridge that
+#     lets an invalid filter compile fails with "Unused '@ts-expect-error'".
+#   * `vitest run`    — the runtime wire contract: exact `path:op:value`
+#     serialization, query params, the permission matrix. No backend required.
+#
+# The suite imports ONLY what ts-core generates (`generated/types`/`query`/
+# `permissions`) — `schemas`/`client`/`api` belong to the ts-client layer and
+# are certified by that repository's TCK (runtime.client + interop against a
+# live k6-certified backend). Framework adapters (react-rest, ...) compose on
+# ts-core and add only a `tsc --noEmit` glue smoke on top of this.
+name: Bridge Certification (TypeScript per-language TCK)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  # Core repo ref to checkout (branch or tag). Pin to a release tag to lock the
+  # TCK version, or leave `main` to always run against the latest.
+  CORE_VERSION: main
+
+jobs:
+  certify:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Checkout the bridge (templates + tck/) under test.
+      - name: Checkout Bridge
+        uses: actions/checkout@v4
+
+      # 2. Checkout the DomainCraft core (compliance-suite + kitchen-sink).
+      - name: Checkout Core
+        uses: actions/checkout@v4
+        with:
+          repository: DomainCraft/DomainCraft
+          path: core
+          ref: ${{ env.CORE_VERSION }}
+
+      # 3. Set up Go (the core requires Go 1.25+, see go.mod).
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      # 4. Install the CLI from the matching release.
+      - name: Install DomainCraft CLI
+        run: |
+          go install github.com/DomainCraft/DomainCraft/cmd/domaincraft@${{ env.CORE_VERSION == 'main' && 'latest' || env.CORE_VERSION }}
+
+      # 5. Node for tsc + vitest.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # 6. Generate the TS core from kitchen-sink.yaml with THIS bridge
+      #    (ts-core alone — no ts-client/framework layers involved).
+      - name: Generate Code
+        run: |
+          domaincraft generate \
+            --domain ./core/compliance-suite/kitchen-sink.yaml \
+            --bridge . \
+            --output ./tck/generated \
+            --non-interactive
+
+      # 7. Install TCK deps (vitest + typescript).
+      - name: Install TCK Dependencies
+        working-directory: ./tck
+        run: npm install
+
+      # 8. Static type-contract (compiles generated code + @ts-expect-error negatives).
+      - name: Type Contract
+        working-directory: ./tck
+        run: npx tsc --noEmit
+
+      # 9. Runtime wire contract.
+      - name: Runtime Contract
+        working-directory: ./tck
+        run: npx vitest run
